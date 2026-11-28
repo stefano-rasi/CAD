@@ -151,6 +151,10 @@ class Viewer
                 reload()
             elsif key == 'e'
                 export_selected()
+            elsif key == 'h'
+                hide_selected()
+            elsif key == 'a'
+                show_all()
             end
         end
     end
@@ -178,7 +182,9 @@ class Viewer
 
         raycaster.setFromCamera(mouse, @camera)
 
-        intersects = raycaster.intersectObjects(@objects.map { |object| object[:mesh] })
+        visible_meshes = @objects.map { |object| object[:mesh] }.select { |mesh| mesh.visible }
+
+        intersects = raycaster.intersectObjects(visible_meshes)
 
         unless intersects.empty?
             @selected = @objects.find { |object| intersects[0].object == object[:mesh] }
@@ -199,6 +205,25 @@ class Viewer
         if @selected
             Window.location.href = "/export/#{@selected[:index]}/models/#{@model_path}"
         end
+    end
+
+    def hide_selected()
+        if @selected
+            set_visible(@selected, false)
+
+            deselect()
+        end
+    end
+
+    def show_all()
+        @objects.each do |object|
+            set_visible(object, true)
+        end
+    end
+
+    def set_visible(object, visible)
+        object[:mesh].visible = visible
+        object[:lines].visible = visible
     end
 
     def view(type, distance = nil)
