@@ -350,9 +350,12 @@ class Viewer
                 color: object['color'] || MESH_COLOR
             })
 
-            if object['opacity']
+            if object['opacity'] && object['opacity'] < 1
                 material.transparent = true
+
                 material.opacity = object['opacity']
+
+                material.depthWrite = false
             end
 
             mesh = Three::Mesh.new(geometry, material)

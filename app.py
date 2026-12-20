@@ -1,6 +1,7 @@
 import sys
 import base64
 import tempfile
+import threading
 import traceback
 
 from pathlib import Path
@@ -10,14 +11,19 @@ import cadquery as cq
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 
-STL_TOLERANCE = 0.001
-STL_ANGULAR_TOLERANCE = 0.1
+VIEW_TOLERANCE = 0.01
+VIEW_ANGULAR_TOLERANCE = 0.15
+
+EXPORT_TOLERANCE = 0.001
+EXPORT_ANGULAR_TOLERANCE = 0.1
 
 app = flask.Flask(__name__)
 
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 
-exported_stls = {}
+models = {}
+
+models_lock = threading.Lock()
 
 def model_file(path):
     if '..' in Path(path).parts:
@@ -54,17 +60,51 @@ def run_model(file):
 
     return objects
 
-def to_stl(cq_object, directory):
-    stl_file = Path(directory) / 'object.stl'
+def to_stl(cq_object, tolerance, angular_tolerance):
+    with tempfile.TemporaryDirectory() as directory:
+        stl_file = Path(directory) / 'object.stl'
 
-    cq.exporters.export(
-        cq_object,
-        str(stl_file),
-        tolerance=STL_TOLERANCE,
-        angularTolerance=STL_ANGULAR_TOLERANCE
+        cq.exporters.export(
+            cq_object,
+            str(stl_file),
+            tolerance=tolerance,
+            angularTolerance=angular_tolerance
+        )
+
+        return stl_file.read_bytes()
+
+def unmeshed(cq_object):
+    if isinstance(cq_object, cq.Shape):
+        return cq_object.copy()
+
+    return [shape.copy() for shape in cq_object if isinstance(shape, cq.Shape)]
+
+def signature(file):
+    return tuple(
+        (source.name, source.stat().st_mtime_ns)
+        for source in sorted(file.resolve().parent.glob('*.py'))
     )
 
-    return stl_file.read_bytes()
+def load_model(path):
+    file = model_file(path)
+
+    current = signature(file)
+
+    model = models.get(path)
+
+    if model is None or model['signature'] != current:
+        objects = run_model(file)
+
+        model = {
+            'signature': current,
+            'objects': objects,
+            'view_stls': [to_stl(obj['cq_object'], VIEW_TOLERANCE, VIEW_ANGULAR_TOLERANCE) for obj in objects],
+            'export_stls': {}
+        }
+
+        models[path] = model
+
+    return model
 
 @app.route('/styles/<path:path>')
 def styles(path):
@@ -76,17 +116,11 @@ def viewer(path):
 
 @app.route('/stl/models/<path:path>')
 def stl(path):
-    file = model_file(path)
-
     try:
-        objects = run_model(file)
-
-        with tempfile.TemporaryDirectory() as directory:
-            stls = [to_stl(obj['cq_object'], directory) for obj in objects]
+        with models_lock:
+            model = load_model(path)
     except Exception:
         return traceback.format_exc(), 500
-
-    exported_stls[path] = stls
 
     return [
         {
@@ -94,20 +128,37 @@ def stl(path):
             'opacity': obj['opacity'],
             'stl_base64': base64.b64encode(stl).decode('utf-8')
         }
-        for obj, stl in zip(objects, stls)
+        for obj, stl in zip(model['objects'], model['view_stls'])
     ]
 
 @app.route('/export/<int:index>/models/<path:path>')
 def export(index, path):
-    stls = exported_stls.get(path)
+    try:
+        with models_lock:
+            model = load_model(path)
+    except Exception:
+        return traceback.format_exc(), 500
 
-    if stls is None or index >= len(stls):
+    if index >= len(model['objects']):
         flask.abort(404)
+
+    try:
+        with models_lock:
+            if index not in model['export_stls']:
+                model['export_stls'][index] = to_stl(
+                    unmeshed(model['objects'][index]['cq_object']),
+                    EXPORT_TOLERANCE,
+                    EXPORT_ANGULAR_TOLERANCE
+                )
+
+            stl = model['export_stls'][index]
+    except Exception:
+        return traceback.format_exc(), 500
 
     filename = f'{Path(path).stem}-{index + 1}.stl'
 
     return flask.Response(
-        stls[index],
+        stl,
         headers={'Content-Disposition': f'attachment; filename="{filename}"'},
         mimetype='model/stl'
     )
