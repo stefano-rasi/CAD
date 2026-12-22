@@ -49,14 +49,27 @@ def run_model(file):
                 'cq_object': item
             })
 
+    directory = file.resolve().parent
+
+    for name, module in list(sys.modules.items()):
+        source = getattr(module, '__file__', None)
+
+        if source and Path(source).resolve().parent == directory:
+            del sys.modules[name]
+
     code = compile(file.read_text(), str(file), 'exec')
 
-    exec(code, {
-        'cq': cq,
-        '__name__': '__main__',
-        '__file__': str(file.absolute()),
-        'show_object': show_object
-    })
+    sys.path.insert(0, str(directory))
+
+    try:
+        exec(code, {
+            'cq': cq,
+            '__name__': '__main__',
+            '__file__': str(file.absolute()),
+            'show_object': show_object
+        })
+    finally:
+        sys.path.remove(str(directory))
 
     return objects
 
