@@ -8,6 +8,7 @@ from pathlib import Path
 
 import flask
 import cadquery as cq
+import werkzeug.exceptions
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 
@@ -20,8 +21,6 @@ EXPORT_ANGULAR_TOLERANCE = 0.1
 app = flask.Flask(__name__)
 
 app.config['TEMPLATES_AUTO_RELOAD'] = True
-
-models = {}
 
 models_lock = threading.Lock()
 
@@ -41,23 +40,28 @@ def flatten(cq_object):
 def run_model(file):
     objects = []
 
-    def show_object(cq_object, color=None, opacity=None):
+    def show_object(cq_object, color=None, opacity=None, edges=True):
         for item in flatten(cq_object):
             objects.append({
                 'color': color,
+                'edges': edges,
                 'opacity': opacity,
                 'cq_object': item
             })
 
     directory = file.resolve().parent
 
+    installed = Path(sys.base_prefix).resolve()
+
     for name, module in list(sys.modules.items()):
         source = getattr(module, '__file__', None)
 
-        if source and Path(source).resolve().parent == directory:
+        if name != '__main__' and source and not Path(source).resolve().is_relative_to(installed):
             del sys.modules[name]
 
     code = compile(file.read_text(), str(file), 'exec')
+
+    search_path = list(sys.path)
 
     sys.path.insert(0, str(directory))
 
@@ -69,7 +73,7 @@ def run_model(file):
             'show_object': show_object
         })
     finally:
-        sys.path.remove(str(directory))
+        sys.path[:] = search_path
 
     return objects
 
@@ -86,39 +90,6 @@ def to_stl(cq_object, tolerance, angular_tolerance):
 
         return stl_file.read_bytes()
 
-def unmeshed(cq_object):
-    if isinstance(cq_object, cq.Shape):
-        return cq_object.copy()
-
-    return [shape.copy() for shape in cq_object if isinstance(shape, cq.Shape)]
-
-def signature(file):
-    return tuple(
-        (source.name, source.stat().st_mtime_ns)
-        for source in sorted(file.resolve().parent.glob('*.py'))
-    )
-
-def load_model(path):
-    file = model_file(path)
-
-    current = signature(file)
-
-    model = models.get(path)
-
-    if model is None or model['signature'] != current:
-        objects = run_model(file)
-
-        model = {
-            'signature': current,
-            'objects': objects,
-            'view_stls': [to_stl(obj['cq_object'], VIEW_TOLERANCE, VIEW_ANGULAR_TOLERANCE) for obj in objects],
-            'export_stls': {}
-        }
-
-        models[path] = model
-
-    return model
-
 @app.route('/styles/<path:path>')
 def styles(path):
     return flask.send_from_directory('styles', path)
@@ -131,40 +102,34 @@ def viewer(path):
 def stl(path):
     try:
         with models_lock:
-            model = load_model(path)
+            objects = run_model(model_file(path))
+
+            stls = [to_stl(obj['cq_object'], VIEW_TOLERANCE, VIEW_ANGULAR_TOLERANCE) for obj in objects]
     except Exception:
         return traceback.format_exc(), 500
 
     return [
         {
             'color': obj['color'],
+            'edges': obj['edges'],
             'opacity': obj['opacity'],
             'stl_base64': base64.b64encode(stl).decode('utf-8')
         }
-        for obj, stl in zip(model['objects'], model['view_stls'])
+        for obj, stl in zip(objects, stls)
     ]
 
 @app.route('/export/<int:index>/models/<path:path>')
 def export(index, path):
     try:
         with models_lock:
-            model = load_model(path)
-    except Exception:
-        return traceback.format_exc(), 500
+            objects = run_model(model_file(path))
 
-    if index >= len(model['objects']):
-        flask.abort(404)
+            if index >= len(objects):
+                flask.abort(404)
 
-    try:
-        with models_lock:
-            if index not in model['export_stls']:
-                model['export_stls'][index] = to_stl(
-                    unmeshed(model['objects'][index]['cq_object']),
-                    EXPORT_TOLERANCE,
-                    EXPORT_ANGULAR_TOLERANCE
-                )
-
-            stl = model['export_stls'][index]
+            stl = to_stl(objects[index]['cq_object'], EXPORT_TOLERANCE, EXPORT_ANGULAR_TOLERANCE)
+    except werkzeug.exceptions.HTTPException:
+        raise
     except Exception:
         return traceback.format_exc(), 500
 

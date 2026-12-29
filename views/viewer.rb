@@ -190,12 +190,16 @@ class Viewer
             @selected = @objects.find { |object| intersects[0].object == object[:mesh] }
 
             @selected[:lines].material.color.copy(SELECTED_LINE_COLOR)
+
+            @selected[:lines].visible = true
         end
     end
 
     def deselect()
         if @selected
             @selected[:lines].material.color.copy(LINE_COLOR)
+
+            set_visible(@selected, @selected[:mesh].visible)
 
             @selected = nil
         end
@@ -223,7 +227,7 @@ class Viewer
 
     def set_visible(object, visible)
         object[:mesh].visible = visible
-        object[:lines].visible = visible
+        object[:lines].visible = visible && object[:edges]
     end
 
     def view(type, distance = nil)
@@ -367,12 +371,15 @@ class Viewer
                 })
             )
 
+            lines.visible = object['edges']
+
             @scene.add(mesh)
             @scene.add(lines)
 
             @objects << {
                 index: index,
                 mesh: mesh,
+                edges: object['edges'],
                 lines: lines
             }
         end
