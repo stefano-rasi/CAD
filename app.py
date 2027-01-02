@@ -1,4 +1,5 @@
 import sys
+import time
 import base64
 import tempfile
 import threading
@@ -12,6 +13,8 @@ import werkzeug.exceptions
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
 
+MODELS_LIMIT = 5
+
 VIEW_TOLERANCE = 0.01
 VIEW_ANGULAR_TOLERANCE = 0.15
 
@@ -21,6 +24,8 @@ EXPORT_ANGULAR_TOLERANCE = 0.1
 app = flask.Flask(__name__)
 
 app.config['TEMPLATES_AUTO_RELOAD'] = True
+
+models = {}
 
 models_lock = threading.Lock()
 
@@ -37,6 +42,15 @@ def flatten(cq_object):
     else:
         yield cq_object
 
+def local_modules():
+    installed = Path(sys.base_prefix).resolve()
+
+    for name, module in list(sys.modules.items()):
+        source = getattr(module, '__file__', None)
+
+        if name != '__main__' and source and not Path(source).resolve().is_relative_to(installed):
+            yield name, Path(source).resolve()
+
 def run_model(file):
     objects = []
 
@@ -51,13 +65,8 @@ def run_model(file):
 
     directory = file.resolve().parent
 
-    installed = Path(sys.base_prefix).resolve()
-
-    for name, module in list(sys.modules.items()):
-        source = getattr(module, '__file__', None)
-
-        if name != '__main__' and source and not Path(source).resolve().is_relative_to(installed):
-            del sys.modules[name]
+    for name, _ in list(local_modules()):
+        del sys.modules[name]
 
     code = compile(file.read_text(), str(file), 'exec')
 
@@ -76,6 +85,44 @@ def run_model(file):
         sys.path[:] = search_path
 
     return objects
+
+def modified_times(sources):
+    return {source: source.stat().st_mtime_ns if source.exists() else None for source in sources}
+
+def load_model(path):
+    models.pop(path, None)
+
+    file = model_file(path)
+
+    started = time.time_ns()
+
+    objects = run_model(file)
+
+    times = modified_times({file.resolve(), *(source for _, source in local_modules())})
+
+    if all(modified is not None and modified <= started for modified in times.values()):
+        models[path] = {'times': times, 'objects': objects}
+
+    while len(models) > MODELS_LIMIT:
+        del models[next(iter(models))]
+
+    return objects
+
+def exported_model(path):
+    model = models.get(path)
+
+    if model is None or modified_times(model['times']) != model['times']:
+        return load_model(path)
+
+    models[path] = models.pop(path)
+
+    return model['objects']
+
+def unmeshed(cq_object):
+    if isinstance(cq_object, cq.Shape):
+        return cq_object.copy()
+
+    return [shape.copy() for shape in cq_object]
 
 def to_stl(cq_object, tolerance, angular_tolerance):
     with tempfile.TemporaryDirectory() as directory:
@@ -102,7 +149,7 @@ def viewer(path):
 def stl(path):
     try:
         with models_lock:
-            objects = run_model(model_file(path))
+            objects = load_model(path)
 
             stls = [to_stl(obj['cq_object'], VIEW_TOLERANCE, VIEW_ANGULAR_TOLERANCE) for obj in objects]
     except Exception:
@@ -122,12 +169,12 @@ def stl(path):
 def export(index, path):
     try:
         with models_lock:
-            objects = run_model(model_file(path))
+            objects = exported_model(path)
 
             if index >= len(objects):
                 flask.abort(404)
 
-            stl = to_stl(objects[index]['cq_object'], EXPORT_TOLERANCE, EXPORT_ANGULAR_TOLERANCE)
+            stl = to_stl(unmeshed(objects[index]['cq_object']), EXPORT_TOLERANCE, EXPORT_ANGULAR_TOLERANCE)
     except werkzeug.exceptions.HTTPException:
         raise
     except Exception:
